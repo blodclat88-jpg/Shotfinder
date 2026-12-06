@@ -1,0 +1,440 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
+        run: |
+          mkdir -p app/src/main/java/com/example/shotfinder
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ShotFinder"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.shotfinder"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.shotfinder"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.camera:camera-core:1.3.4")
+              implementation("androidx.camera:camera-camera2:1.3.4")
+              implementation("androidx.camera:camera-lifecycle:1.3.4")
+              implementation("androidx.camera:camera-view:1.3.4")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application
+                  android:allowBackup="false"
+                  android:label="Shot Finder"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/shotfinder/MainActivity.kt <<'EOF'
+          package com.example.shotfinder
+
+          import android.Manifest
+          import android.animation.ValueAnimator
+          import android.content.ContentValues
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.util.Base64
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.AspectRatio
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageCapture
+          import androidx.camera.core.ImageCaptureException
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.util.concurrent.Executors
+          import java.util.concurrent.TimeUnit
+
+          class OverlayView(c: Context) : View(c) {
+              private var cur = RectF()
+              private var tgt: RectF? = null
+              private var anim: ValueAnimator? = null
+              private val p = Paint().apply {
+                  color = Color.parseColor("#E8590C")
+                  style = Paint.Style.STROKE
+                  strokeWidth = 8f
+              }
+
+              fun setBox(x: Float, y: Float, w: Float, h: Float) {
+                  val to = RectF(x * width, y * height, (x + w) * width, (y + h) * height)
+                  if (tgt == null) {
+                      cur = RectF(to)
+                      tgt = to
+                      invalidate()
+                      return
+                  }
+                  val from = RectF(cur)
+                  anim?.cancel()
+                  anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                      duration = 600
+                      addUpdateListener { a ->
+                          val t = a.animatedValue as Float
+                          cur = RectF(
+                              from.left + (to.left - from.left) * t,
+                              from.top + (to.top - from.top) * t,
+                              from.right + (to.right - from.right) * t,
+                              from.bottom + (to.bottom - from.bottom) * t
+                          )
+                          invalidate()
+                      }
+                      start()
+                  }
+                  tgt = to
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  if (tgt != null) canvas.drawRect(cur, p)
+              }
+          }
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var preview: PreviewView
+              private lateinit var overlay: OverlayView
+              private lateinit var info: TextView
+              private lateinit var keyRow: LinearLayout
+              private var camera: Camera? = null
+              private var capture: ImageCapture? = null
+
+              @Volatile private var auto = true
+              @Volatile private var lastTime = 0L
+              @Volatile private var lastZoom = 1f
+
+              private val http = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+              private val exec = Executors.newSingleThreadExecutor()
+
+              private val prompt = "You are a photography coach. This is a live camera frame. " +
+                  "Pick the best composition available from where the camera is now. Reply ONLY JSON: " +
+                  "{\"zoom\":number (zoom multiplier relative to this frame, 1 = no change)," +
+                  "\"frame\":{\"x\":0-1,\"y\":0-1,\"w\":0-1,\"h\":0-1} (best crop as fractions, top-left origin)," +
+                  "\"move\":\"short sentence: where to move or stand\"," +
+                  "\"tip\":\"short sentence on angle or light\"}"
+
+              private val askCam = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  if (ok) startCamera() else info.text = "Camera permission is needed."
+              }
+
+              private fun prefs() = getSharedPreferences("p", Context.MODE_PRIVATE)
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  val dp = resources.displayMetrics.density
+                  val pad = (12 * dp).toInt()
+                  val stageW = resources.displayMetrics.widthPixels - 2 * pad
+                  val mp = LinearLayout.LayoutParams.MATCH_PARENT
+                  val wc = LinearLayout.LayoutParams.WRAP_CONTENT
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  keyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val keyBox = EditText(this).apply {
+                      hint = "Paste your Gemini key"
+                      setSingleLine()
+                  }
+                  val save = Button(this).apply { text = "Save" }
+                  keyRow.addView(keyBox, LinearLayout.LayoutParams(0, wc, 1f))
+                  keyRow.addView(save, LinearLayout.LayoutParams(wc, wc))
+                  if (!prefs().getString("k", "").isNullOrEmpty()) keyRow.visibility = View.GONE
+                  col.addView(keyRow, LinearLayout.LayoutParams(mp, wc))
+                  save.setOnClickListener {
+                      val k = keyBox.text.toString().trim()
+                      if (k.isNotEmpty()) {
+                          prefs().edit().putString("k", k).apply()
+                          keyRow.visibility = View.GONE
+                      }
+                  }
+
+                  val stage = FrameLayout(this)
+                  preview = PreviewView(this)
+                  overlay = OverlayView(this)
+                  stage.addView(preview, FrameLayout.LayoutParams(mp, mp))
+                  stage.addView(overlay, FrameLayout.LayoutParams(mp, mp))
+                  col.addView(stage, LinearLayout.LayoutParams(stageW, stageW * 4 / 3))
+
+                  info = TextView(this).apply {
+                      textSize = 18f
+                      setPadding(0, pad, 0, pad)
+                      text = "Point at a scene. Long-press here to change your key."
+                      setOnLongClickListener { keyRow.visibility = View.VISIBLE; true }
+                  }
+                  col.addView(info, LinearLayout.LayoutParams(mp, wc))
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val autoBtn = Button(this).apply { text = "Auto: on" }
+                  val zoomBtn = Button(this).apply { text = "Apply zoom" }
+                  val shootBtn = Button(this).apply { text = "Shoot" }
+                  row.addView(autoBtn, LinearLayout.LayoutParams(0, wc, 1f))
+                  row.addView(zoomBtn, LinearLayout.LayoutParams(0, wc, 1f))
+                  row.addView(shootBtn, LinearLayout.LayoutParams(0, wc, 1f))
+                  col.addView(row, LinearLayout.LayoutParams(mp, wc))
+
+                  autoBtn.setOnClickListener {
+                      auto = !auto
+                      autoBtn.text = if (auto) "Auto: on" else "Auto: off"
+                  }
+                  zoomBtn.setOnClickListener {
+                      val c = camera ?: return@setOnClickListener
+                      val z = c.cameraInfo.zoomState.value ?: return@setOnClickListener
+                      c.cameraControl.setZoomRatio((z.zoomRatio * lastZoom).coerceIn(z.minZoomRatio, z.maxZoomRatio))
+                  }
+                  shootBtn.setOnClickListener { shoot() }
+
+                  setContentView(ScrollView(this).apply { addView(col) })
+                  askCam.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun startCamera() {
+                  val fut = ProcessCameraProvider.getInstance(this)
+                  fut.addListener({
+                      val provider = fut.get()
+                      val pv = Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
+                      pv.setSurfaceProvider(preview.surfaceProvider)
+                      val ia = ImageAnalysis.Builder()
+                          .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                          .build()
+                      ia.setAnalyzer(exec) { p -> analyze(p) }
+                      val ic = ImageCapture.Builder()
+                          .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                          .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                          .build()
+                      capture = ic
+                      provider.unbindAll()
+                      camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pv, ia, ic)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun shoot() {
+                  val ic = capture ?: return
+                  val cv = ContentValues().apply {
+                      put(MediaStore.MediaColumns.DISPLAY_NAME, "ShotFinder_" + System.currentTimeMillis())
+                      put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                      put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ShotFinder")
+                  }
+                  val opts = ImageCapture.OutputFileOptions.Builder(
+                      contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv
+                  ).build()
+                  ic.takePicture(opts, ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageSavedCallback {
+                      override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                          Toast.makeText(this@MainActivity, "Saved to Pictures/ShotFinder", Toast.LENGTH_SHORT).show()
+                      }
+
+                      override fun onError(e: ImageCaptureException) {
+                          Toast.makeText(this@MainActivity, "Couldn't save: " + e.message, Toast.LENGTH_LONG).show()
+                      }
+                  })
+              }
+
+              private fun analyze(p: ImageProxy) {
+                  val key = prefs().getString("k", "") ?: ""
+                  if (!auto || key.isEmpty() || System.currentTimeMillis() - lastTime < 1500) {
+                      p.close()
+                      return
+                  }
+                  try {
+                      val rot = p.imageInfo.rotationDegrees.toFloat()
+                      val raw = try { p.toBitmap() } finally { p.close() }
+                      val m = Matrix().apply { postRotate(rot) }
+                      var bmp = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                      val s = 768f / maxOf(bmp.width, bmp.height)
+                      bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true)
+                      val out = ByteArrayOutputStream()
+                      bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                      ask(key, Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                  } catch (e: Exception) {
+                      show("Error: " + (e.message ?: "unknown"))
+                  } finally {
+                      lastTime = System.currentTimeMillis()
+                  }
+              }
+
+              private fun ask(key: String, b64: String) {
+                  val part1 = JSONObject().put("inlineData", JSONObject().put("mimeType", "image/jpeg").put("data", b64))
+                  val part2 = JSONObject().put("text", prompt)
+                  val body = JSONObject()
+                      .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(part1).put(part2))))
+                      .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                      .toString()
+                  var err = ""
+                  for (model in listOf("gemini-3.8-flash", "gemini-2.5-flash")) {
+                      val req = Request.Builder()
+                          .url("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent")
+                          .header("x-goog-api-key", key)
+                          .post(body.toRequestBody("application/json".toMediaType()))
+                          .build()
+                      http.newCall(req).execute().use { r ->
+                          val raw = r.body?.string() ?: ""
+                          if (r.isSuccessful) {
+                              handle(raw)
+                              return
+                          }
+                          err = try {
+                              JSONObject(raw).getJSONObject("error").getString("message")
+                          } catch (e: Exception) {
+                              "HTTP " + r.code
+                          }
+                          if (r.code == 429) {
+                              show("Too many scans (free limit). Wait a minute.")
+                              return
+                          }
+                          if (r.code != 404 && r.code != 400) {
+                              show("Gemini error: " + err)
+                              return
+                          }
+                      }
+                  }
+                  show("Gemini error: " + err)
+              }
+
+              private fun handle(raw: String) {
+                  val text = JSONObject(raw).getJSONArray("candidates").getJSONObject(0)
+                      .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                      .replace("```json", "").replace("```", "").trim()
+                  val j = JSONObject(text)
+                  val f = j.getJSONObject("frame")
+                  lastZoom = j.getDouble("zoom").toFloat()
+                  val x = f.getDouble("x").toFloat().coerceIn(0f, 1f)
+                  val y = f.getDouble("y").toFloat().coerceIn(0f, 1f)
+                  val w = f.getDouble("w").toFloat().coerceIn(0.05f, 1f)
+                  val h = f.getDouble("h").toFloat().coerceIn(0.05f, 1f)
+                  val msg = String.format("Zoom %.1fx\n%s\n%s", lastZoom, j.getString("move"), j.getString("tip"))
+                  runOnUiThread {
+                      overlay.setBox(x, y, w, h)
+                      info.text = msg
+                  }
+              }
+
+              private fun show(t: String) {
+                  runOnUiThread { info.text = t }
+              }
+          }
+          EOF
+      - name: Build
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          gradle assembleDebug --stacktrace
+      - name: Keep a copy
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShotFinder-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ShotFinder.apk
+          gh release create "build-${{ github.run_number }}" ShotFinder.apk --title "Shot Finder build ${{ github.run_number }}" --notes "Download ShotFinder.apk and install it."
